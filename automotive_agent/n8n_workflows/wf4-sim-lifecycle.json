@@ -1,0 +1,155 @@
+{
+  "name": "WF4 - SIM Lifecycle (Vodafone IoT)",
+  "nodes": [
+    {
+      "id": "webhook-entry",
+      "name": "Webhook (from LangGraph Agent)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [250, 300],
+      "parameters": {
+        "path": "sim-lifecycle",
+        "options": {
+          "responseMode": "lastNode"
+        }
+      },
+      "webhookId": "sim-lifecycle"
+    },
+    {
+      "id": "validate-vin",
+      "name": "Validate VIN",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [450, 300],
+      "parameters": {
+        "language": "python",
+        "sourceCode": "import re\n\ndata = $json['body']['data']\nvin = data.get('vin', '')\n\n# VIN validation: 17 chars, no I/O/Q\nif not re.match(r'^[A-HJ-NPR-Z0-9]{17}$', vin.upper()):\n    raise Exception(f'Invalid VIN: {vin}')\n\nreturn {\n    'valid': True,\n    'vin': vin.upper(),\n    'action': $json['body']['action'],\n    'sim_type': data.get('sim_type', 'esim'),\n    'user_id': data.get('user_id')\n}"
+      }
+    },
+    {
+      "id": "vodafone-get-status",
+      "name": "Get Current SIM Status from Vodafone",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [650, 200],
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.vodafone.com/iot/v1/sim/status?vin={{ $json['vin'] }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-API-Key", "value": "={{ $credentials.vodafoneIotApi.apiKey }}" },
+            { "name": "X-Region", "value": "EU" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "check-state",
+      "name": "Check Current State vs Desired Action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 2,
+      "position": [850, 300],
+      "parameters": {
+        "dataType": "string",
+        "value1": "={{ $json['action'] }}",
+        "rules": [
+          { "outputKey": "activate", "value": "activate" },
+          { "outputKey": "deactivate", "value": "deactivate" },
+          { "outputKey": "pair", "value": "pair" },
+          { "outputKey": "unpair", "value": "unpair" },
+          { "outputKey": "status", "value": "status" }
+        ]
+      }
+    },
+    {
+      "id": "vodafone-execute",
+      "name": "Execute SIM Action on Vodafone IoT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1050, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.vodafone.com/iot/v1/sim/{{ $json['action'] }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "vin", "value": "={{ $json['vin'] }}" },
+            { "name": "simType", "value": "={{ $json['sim_type'] }}" },
+            { "name": "region", "value": "EU" }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      }
+    },
+    {
+      "id": "wait-confirm",
+      "name": "Wait for Confirmation",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [1250, 300],
+      "parameters": {
+        "amount": 5,
+        "unit": "seconds"
+      }
+    },
+    {
+      "id": "vodafone-verify",
+      "name": "Verify SIM Status Changed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1450, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.vodafone.com/iot/v1/sim/status?vin={{ $json['vin'] }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      }
+    },
+    {
+      "id": "log-result",
+      "name": "Log + Return Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1650, 300],
+      "parameters": {
+        "language": "python",
+        "sourceCode": "return {\n    'success': True,\n    'vin': $json['vin'],\n    'action': $json['action'],\n    'newStatus': $json['status'],\n    'message': f\"SIM { $json['action'] } completed for { $json['vin'] }\",\n    'timestamp': __import__('datetime').datetime.utcnow().isoformat()\n}"
+      }
+    },
+    {
+      "id": "return-error",
+      "name": "Error Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1050, 500],
+      "parameters": {
+        "language": "python",
+        "sourceCode": "return {\n    'success': False,\n    'error': str($json.get('error', 'Unknown error')),\n    'vin': $json.get('vin', 'Unknown'),\n    'action': $json['action'],\n    'timestamp': __import__('datetime').datetime.utcnow().isoformat()\n}"
+      }
+    }
+  ],
+  "connections": {
+    "webhook-entry": { "main": [[ { "node": "validate-vin", "type": "main", "index": 0 } ]] },
+    "validate-vin": { "main": [[ { "node": "vodafone-get-status", "type": "main", "index": 0 } ]] },
+    "vodafone-get-status": { "main": [[ { "node": "check-state", "type": "main", "index": 0 } ]] },
+    "check-state": {
+      "main": [
+        [ { "node": "vodafone-execute", "type": "main", "index": 0 } ],
+        [ { "node": "vodafone-execute", "type": "main", "index": 0 } ],
+        [ { "node": "vodafone-execute", "type": "main", "index": 0 } ],
+        [ { "node": "vodafone-execute", "type": "main", "index": 0 } ],
+        [ { "node": "log-result", "type": "main", "index": 0 } ]
+      ]
+    },
+    "vodafone-execute": { "main": [[ { "node": "wait-confirm", "type": "main", "index": 0 } ]] },
+    "wait-confirm": { "main": [[ { "node": "vodafone-verify", "type": "main", "index": 0 } ]] },
+    "vodafone-verify": { "main": [[ { "node": "log-result", "type": "main", "index": 0 } ]] }
+  }
+}
